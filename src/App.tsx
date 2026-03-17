@@ -45,6 +45,7 @@ export default function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [isVoiceConnecting, setIsVoiceConnecting] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [showUI, setShowUI] = useState(true);
   const [lastScrollY, setLastScrollY] = useState(0);
 
@@ -72,10 +73,14 @@ export default function App() {
 
   const startAudioCapture = async () => {
     try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('A böngésző nem támogatja a hangrögzítést.');
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
       
       const audioContext = new AudioContext({ sampleRate: 16000 });
+      await audioContext.resume();
       audioContextRef.current = audioContext;
       
       const source = audioContext.createMediaStreamSource(stream);
@@ -101,6 +106,7 @@ export default function App() {
       processor.connect(audioContext.destination);
     } catch (err) {
       console.error("Error capturing audio:", err);
+      setVoiceError('Mikrofon hozzáférés megtagadva vagy hiba történt.');
       stopVoiceAssistant();
     }
   };
@@ -122,12 +128,23 @@ export default function App() {
     const base64Data = audioQueueRef.current.shift()!;
     
     try {
-      const audioData = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0)).buffer;
-      const audioContext = audioContextRef.current || new AudioContext({ sampleRate: 24000 });
-      if (!audioContextRef.current) audioContextRef.current = audioContext;
+      if (!audioContextRef.current) {
+        audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+      }
+      const audioContext = audioContextRef.current;
+      
+      if (audioContext.state === 'suspended') {
+        await audioContext.resume();
+      }
 
-      const floatData = new Float32Array(audioData.byteLength / 2);
-      const intData = new Int16Array(audioData);
+      const binaryString = atob(base64Data);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      
+      const intData = new Int16Array(bytes.buffer);
+      const floatData = new Float32Array(intData.length);
       for (let i = 0; i < intData.length; i++) {
         floatData[i] = intData[i] / 32768.0;
       }
@@ -137,9 +154,20 @@ export default function App() {
       
       const source = audioContext.createBufferSource();
       source.buffer = buffer;
-      source.connect(audioContext.destination);
-      source.onended = () => processAudioQueue();
-      source.start();
+      
+      // Use a gain node to prevent clipping and smooth transitions
+      const gainNode = audioContext.createGain();
+      gainNode.gain.setValueAtTime(1, audioContext.currentTime);
+      
+      source.connect(gainNode);
+      gainNode.connect(audioContext.destination);
+      
+      source.onended = () => {
+        source.disconnect();
+        gainNode.disconnect();
+        processAudioQueue();
+      };
+      source.start(0);
     } catch (err) {
       console.error("Error playing audio:", err);
       processAudioQueue();
@@ -148,13 +176,29 @@ export default function App() {
 
   const startVoiceAssistant = async () => {
     setIsVoiceConnecting(true);
+    setVoiceError(null);
     try {
-      const stats = calculateLocalStats(data);
+      if (!process.env.GEMINI_API_KEY) {
+        throw new Error('Hiányzó API kulcs. Kérlek ellenőrizd a beállításokat.');
+      }
+
+      const stats = calculateLocalStats(filteredData);
       const dataSummary = `
-        Total Net Time: ${stats.totalNetTime}
-        Total Breaks: ${stats.totalBreaks}
-        Employee Count: ${stats.employeeCount}
-        Recent Records: ${JSON.stringify(data.slice(-10))}
+        Current Filters:
+        - Selected Employee: ${selectedUser}
+        - Date Range: ${startDate || 'N/A'} to ${endDate || 'N/A'}
+        
+        Stats for current view:
+        - Total Net Time: ${stats.totalNetTime}
+        - Total Breaks: ${stats.totalBreaks}
+        - Total Siesta: ${stats.totalSiesta}
+        - Employee Count in view: ${stats.employeeCount}
+        
+        User Breakdown (Top/Selected):
+        ${JSON.stringify(stats.userBreakdown.slice(0, 20))}
+        
+        Sample Records (First 5 and Last 10 of current view):
+        ${JSON.stringify([...filteredData.slice(0, 5), ...filteredData.slice(-10)])}
       `;
 
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
@@ -163,11 +207,16 @@ export default function App() {
         config: {
           responseModalities: [Modality.AUDIO],
           systemInstruction: `You are Cortado AI, a professional workforce analytics assistant. 
-          You have access to the following workforce data summary: ${dataSummary}.
-          Analyze this data and answer questions about employee performance, work hours, and efficiency.
-          Be concise, professional, and helpful. Use Hungarian language.`,
+          You have access to the following workforce data summary (which respects the user's current filters): ${dataSummary}.
+          
+          Guidelines:
+          1. Use the provided "Stats for current view" as the primary source of truth for totals.
+          2. If the user asks about a specific person or date, check if it matches the "Current Filters".
+          3. Analyze the "Recent Records" to give specific examples if asked.
+          4. Be concise, professional, and helpful. 
+          5. Always respond in Hungarian.`,
           speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Zephyr" } }
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } }
           }
         },
         callbacks: {
@@ -191,6 +240,7 @@ export default function App() {
       sessionRef.current = session;
     } catch (err) {
       console.error("Failed to connect to Live API:", err);
+      setVoiceError(err instanceof Error ? err.message : 'Ismeretlen hiba a csatlakozáskor');
       setIsVoiceConnecting(false);
     }
   };
@@ -295,20 +345,38 @@ export default function App() {
 
   const calculateLocalStats = (records: WorkRecord[]) => {
     let netMins = 0, breakMins = 0, siestaMins = 0;
-    const users = new Set();
+    const userStats: Record<string, { net: number, breaks: number }> = {};
     
     records.forEach(r => {
-      netMins += parseTimeToMinutes(r.netTime);
-      breakMins += parseTimeToMinutes(r.totalBreaks);
-      siestaMins += parseTimeToMinutes(r.totalSiesta);
-      users.add(r.userName);
+      const net = parseTimeToMinutes(r.netTime);
+      const brk = parseTimeToMinutes(r.totalBreaks);
+      const sie = parseTimeToMinutes(r.totalSiesta);
+      
+      netMins += net;
+      breakMins += brk;
+      siestaMins += sie;
+      
+      if (!userStats[r.userName]) {
+        userStats[r.userName] = { net: 0, breaks: 0 };
+      }
+      userStats[r.userName].net += net;
+      userStats[r.userName].breaks += brk;
     });
+
+    const topEmployees = Object.entries(userStats)
+      .map(([name, s]) => ({
+        name,
+        netTime: formatMinutesToTime(s.net),
+        breaks: formatMinutesToTime(s.breaks)
+      }))
+      .sort((a, b) => b.name.localeCompare(a.name));
 
     return {
       totalNetTime: formatMinutesToTime(netMins),
       totalBreaks: formatMinutesToTime(breakMins),
       totalSiesta: formatMinutesToTime(siestaMins),
-      employeeCount: users.size
+      employeeCount: Object.keys(userStats).length,
+      userBreakdown: topEmployees
     };
   };
 
@@ -657,25 +725,30 @@ export default function App() {
       </div>
 
       <header className={cn(
-        "fixed top-6 left-1/2 -translate-x-1/2 z-[100] glass-dark border border-white/10 rounded-[2.5rem] px-8 h-20 flex items-center justify-between shadow-2xl w-[calc(100%-3rem)] max-w-7xl transition-all duration-500",
+        "fixed top-6 left-1/2 -translate-x-1/2 z-[100] glass-dark border border-white/10 rounded-[2rem] px-6 h-14 flex items-center justify-center shadow-2xl w-auto min-w-[300px] transition-all duration-500 hover:scale-[1.02] active:scale-[0.98]",
         showUI ? "translate-y-0 opacity-100" : "-translate-y-32 opacity-0"
-      )}>
-        <div className="flex items-center gap-4">
-          <div>
-            <h1 className="text-xl font-display font-normal tracking-tighter leading-none text-white/90">
+      )} style={{ perspective: '1000px', transformStyle: 'preserve-3d' }}>
+        <motion.div 
+          className="flex items-center gap-6"
+          initial={{ rotateX: 0 }}
+          animate={{ rotateX: [0, 2, 0, -2, 0] }}
+          transition={{ duration: 6, repeat: Infinity, ease: "easeInOut" }}
+        >
+          <div className="flex items-center gap-3">
+            <h1 className="text-lg font-display font-normal tracking-tighter leading-none text-white/90">
               c<span className="text-blue-400">oo</span>rtado <span className="font-black">AI</span>
             </h1>
-            <p className="text-[9px] font-mono text-white/20 uppercase tracking-[0.5em] mt-1 font-bold">dashboard</p>
+            <div className="h-4 w-[1px] bg-white/10" />
+            <p className="text-[8px] font-mono text-white/40 uppercase tracking-[0.4em] font-bold">dashboard</p>
           </div>
-        </div>
-        <div className="flex items-center gap-8">
-          <div className="flex items-center gap-3">
-            <div className="text-right hidden sm:block">
-              <p className="text-xs font-bold leading-none text-white/90">Zoltán Sz.</p>
-              <p className="text-[9px] text-white/20 font-medium mt-1">Administrator</p>
-            </div>
+          
+          <div className="h-4 w-[1px] bg-white/10 hidden sm:block" />
+          
+          <div className="hidden sm:flex items-center gap-2">
+            <p className="text-[10px] font-bold leading-none text-white/70">Zoltán Sz.</p>
+            <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
           </div>
-        </div>
+        </motion.div>
       </header>
 
       <main className="relative z-10 max-w-7xl mx-auto px-6 pt-32 pb-32 space-y-12">
@@ -769,8 +842,11 @@ export default function App() {
 
                   <div className="text-left relative z-10 flex-grow">
                     <h3 className="text-lg font-display font-black tracking-tight text-white uppercase leading-none">Voice AI</h3>
-                    <p className="text-[8px] font-mono font-bold text-white/20 uppercase tracking-[0.3em] mt-2">
-                      {isVoiceConnecting ? "Connecting..." : isVoiceActive ? "Listening..." : "Start Assistant"}
+                    <p className={cn(
+                      "text-[8px] font-mono font-bold uppercase tracking-[0.3em] mt-2",
+                      voiceError ? "text-red-400" : "text-white/20"
+                    )}>
+                      {voiceError || (isVoiceConnecting ? "Connecting..." : isVoiceActive ? "Listening..." : "Start Assistant")}
                     </p>
                   </div>
 
